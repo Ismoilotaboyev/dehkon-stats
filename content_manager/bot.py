@@ -96,6 +96,9 @@ def handle_text(msg):
                 send(chat,'⏳ So‘rovingiz Super Admin’ga yuborildi. Ruxsat berilgach shu yerga xabar keladi.')
                 request_access(msg['from'])
         return
+    state=rclient().get(f'pending:{actor}')
+    if state and state.startswith('sedit:') and not raw.startswith('/'):
+        sender_edit(actor,chat,state.split(':',1)[1],raw); return
     if actor not in superadmins():
         with Session() as db:
             if not permitted_brands(db,actor): send(chat,'⛔ Ruxsat yo‘q. /start orqali murojaat qiling.'); return
@@ -260,6 +263,10 @@ def handle_callback(callback):
     if data.startswith('ptype:'):
         _,video_id,key=data.split(':',2)
         choose_post_type(actor,chat,video_id,'' if key=='-' else key);return
+    if data.startswith('snd:'):
+        parts=data.split(':',2)
+        if len(parts)==3: sender_action(actor,chat,parts[1],parts[2])
+        return
     if actor not in superadmins(): send(chat,'⛔ Faqat Super Admin.');return
     admin_action(actor,chat,data)
 
@@ -957,6 +964,38 @@ def handle_approval(actor,chat,action,video_id):
         rclient().setex(f'pending:{actor}',600,'editcap:'+video_id)
         send(chat,'✏️ Yangi caption matnini bitta xabar qilib yuboring (Instagram Reels va Telegram Story uchun, 2200 belgigacha).\nYouTube matni o‘zgarmaydi.')
         return
+
+
+def sender_action(actor,chat,action,video_id):
+    """✅ Tasdiqlash / ✏️ Tahrirlash under the AI text, pressed by the person who sent the video."""
+    with Session() as db:
+        v=db.get(Video,video_id)
+        ok=bool(v and v.sender_id==actor and v.status=='awaiting_sender')
+    if not ok:
+        send(chat,'ℹ️ Bu video allaqachon tasdiqlangan yoki topilmadi.');return
+    if action=='ok':
+        rclient().delete(f'pending:{actor}')
+        from .worker import release_video
+        reply=release_video(video_id,actor)
+        send(chat,reply or 'ℹ️ Bu video allaqachon tasdiqlangan yoki topilmadi.');return
+    if action=='edit':
+        rclient().setex(f'pending:{actor}',86400,'sedit:'+video_id)
+        send(chat,'✏️ To‘g‘rilangan matnni bitta xabar qilib yuboring (2200 belgigacha).')
+        return
+
+
+def sender_edit(actor,chat,video_id,text):
+    from .approval import sender_preview, sender_markup
+    if len(text)>2200: send(chat,'⚠️ 2200 belgidan oshmasin. Qaytadan yuboring.'); return
+    with Session.begin() as db:
+        v=db.get(Video,video_id)
+        ok=bool(v and v.sender_id==actor and v.status=='awaiting_sender')
+        if ok:
+            v.caption=text
+            db.add(Audit(actor=actor,action='caption_edited_by_sender',brand_slug=v.brand_slug,details=video_id))
+    rclient().delete(f'pending:{actor}')
+    if not ok: send(chat,'ℹ️ Bu video allaqachon tasdiqlangan yoki topilmadi.'); return
+    send(chat,sender_preview(video_id),sender_markup(video_id))
 
 
 def edit_caption(actor,chat,video_id,text):

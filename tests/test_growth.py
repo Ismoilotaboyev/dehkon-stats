@@ -218,6 +218,8 @@ def photo_env(env, monkeypatch, tmp_path):
     monkeypatch.setattr(worker, 'upload_blob', lambda local, key: shutil.copy(local, store / key.replace('/', '__')) and key)
     monkeypatch.setattr(worker, 'download_blob', lambda key, local: shutil.copy(store / key.replace('/', '__'), local) and Path(local))
     monkeypatch.setattr(worker, 'send_photo', lambda chat, path, caption='': calls['photos'].append(Path(path).stat().st_size))
+    # After the sender confirms, the admin preview reuses the Telegram file_id.
+    monkeypatch.setattr(worker, 'telegram', lambda method, payload=None, **k: calls['photos'].append(payload.get('photo')) if method == 'sendPhoto' else None)
     monkeypatch.setattr(worker, 'ig_publish', lambda a, surface, key, cap: calls['ig'].append((surface, key)) or 'IG' + surface)
     monkeypatch.setattr(worker, 'telegram_business_story', lambda a, path, cap, dur, kind='video': calls['tg'].append(kind) or 'TG1')
     monkeypatch.setenv('IG_ENABLE_TRIAL', 'true')
@@ -250,7 +252,11 @@ def test_photo_pipeline(photo_env, env):
         out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=width,height', '-of', 'csv=p=0',
                               str(store / f'media__photo-brand__{v.id}__{name}')], capture_output=True, text=True).stdout.strip()
         assert out == f'{size[0]},{size[1]}'
-    assert calls['photos'], 'photo preview sent to admin'
+    with Session() as db:
+        assert db.get(Video, v.id).status == 'awaiting_sender'
+    assert not calls['photos'], 'nothing goes to the admin before the sender confirms'
+    _press(7003, f'snd:ok:{v.id}')
+    assert calls['photos'] == ['BIG'], 'photo preview sent to admin'
     bot.handle_approval(1, 1, 'ok', v.id)
     worker.publish_video(v.id)
     assert sorted(calls['ig']) == [('instagram_post', f'media/photo-brand/{v.id}/vertical.jpg'),
@@ -272,6 +278,7 @@ def test_auto_publish_uses_next_free_slot(photo_env, env):
             vid = db.scalars(select(Video).where(Video.sender_id == 7003, Video.message_id == mid)).one().id
         _press(7003, f'go:{vid}')
         worker.prepare_video(vid); ids.append(vid)
+        _press(7003, f'snd:ok:{vid}')
     with Session() as db:
         times = [timeutil.aware(db.get(Video, i).scheduled_at) for i in ids]
         assert all(db.get(Video, i).status == 'scheduled' for i in ids)
@@ -423,3 +430,25 @@ def test_templates_admin(env):
     bot.handle_text(msg(1, '19:00, 9:00'))
     with Session() as db:
         assert db.get(Brand, 'tpl-brand').publish_slots == '09:00, 19:00'
+
+
+def test_sender_edit_then_confirm(env, monkeypatch):
+    brand('sedit-brand', auto_publish=True)
+    with Session.begin() as db:
+        db.add(Membership(telegram_id=7010, brand_slug='sedit-brand'))
+        db.add(Video(id='se1', sender_id=7010, message_id=901, file_id='f', brand_slug='sedit-brand',
+                     status='awaiting_sender', caption='AI matn'))
+    _press(7011, 'snd:edit:se1')  # not the sender
+    assert env['redis'].get('pending:7011') is None
+    _press(7010, 'snd:edit:se1')
+    bot.handle_text({'from': {'id': 7010}, 'chat': {'id': 7010, 'type': 'private'}, 'text': 'Yangi matn'})
+    with Session() as db:
+        assert db.get(Video, 'se1').caption == 'Yangi matn'
+    text, markup = [(t, m) for c, t, m in env['sent'] if c == 7010][-1]
+    assert 'Yangi matn' in text and _codes(markup) == ['snd:ok:se1', 'snd:edit:se1']
+    _press(7010, 'snd:ok:se1')
+    with Session() as db:
+        assert db.get(Video, 'se1').status == 'approved'
+    assert env['published'] == ['se1']
+    _press(7010, 'snd:ok:se1')  # second press does nothing
+    assert env['published'] == ['se1']

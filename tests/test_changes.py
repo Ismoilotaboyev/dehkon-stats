@@ -175,6 +175,7 @@ def e2e(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, 'download_blob', download)
     monkeypatch.setattr(worker, 'send', lambda chat, text, markup=None: calls['sent'].append((chat, text, markup)))
     monkeypatch.setattr(worker, 'send_video', lambda chat, path, caption='': calls['videos'].append((chat, path)))
+    monkeypatch.setattr(worker, 'telegram', lambda method, payload=None, **k: calls['videos'].append((payload['chat_id'], payload.get('video'))))
     monkeypatch.setattr(worker, 'public_temporary_url', lambda key, expires=3600: 'https://example/' + key)
     monkeypatch.setenv('TELEGRAM_LOCAL_MODE', 'true')
     monkeypatch.setenv('IG_ENABLE_TRIAL', 'false')
@@ -201,6 +202,15 @@ def test_prepare_approve_publish(e2e, monkeypatch):
 
     with Session() as db:
         v = db.get(Video, 've')
+        assert v.status == 'awaiting_sender'
+    # Sender sees the AI text with ✅ Tasdiqlash / ✏️ Tahrirlash; nothing reaches the admin yet
+    mine = [m for c, t, m in calls['sent'] if c == 777 and m]
+    assert mine and [b['text'] for b in mine[-1]['inline_keyboard'][0]] == ['✅ Tasdiqlash', '✏️ Tahrirlash']
+    assert calls['videos'] == []
+    assert 'tasdig' in worker.release_video('ve', 777)
+    assert worker.release_video('ve', 777) is None  # double press
+    with Session() as db:
+        v = db.get(Video, 've')
         assert v.status == 'awaiting_approval'
         assert v.story_parts == 2 and v.tg_story_parts == 2
         pubs = {(p.surface, p.part): p.status for p in db.scalars(select(Publication).where(Publication.video_id == 've'))}
@@ -219,7 +229,6 @@ def test_prepare_approve_publish(e2e, monkeypatch):
     preview = [t for c, t, m in calls['sent'] if c == 1 and m]
     assert preview and 'Instagram Story → e2e_ig (2 qism' in preview[0] and 'Trial Reels yoqilmagan' in preview[0]
     assert 'Hook (Story videosiga yozilgan)' not in preview[0]
-    assert any(c == 777 and 'tasdig' in t for c, t, _ in calls['sent'])
 
     # publish before approval does nothing
     worker.publish_video('ve')
@@ -491,19 +500,27 @@ def test_auto_publish_skips_approval(fastworker, monkeypatch):
         db.add(Video(id='au1', sender_id=888, message_id=3001, file_id='f', brand_slug='auto-brand', status='queued'))
     worker.prepare_video('au1')
     with Session() as db:
+        assert db.get(Video, 'au1').status == 'awaiting_sender'
+    assert fastworker['queued'] == []
+    assert worker.release_video('au1', 999) is None  # someone else cannot confirm
+    assert 'joylanmoqda' in worker.release_video('au1', 888)
+    with Session() as db:
         v = db.get(Video, 'au1')
         assert v.status == 'approved' and v.approved_by == 0
     assert fastworker['queued'] == ['au1']
     admin_msgs = [(t, m) for c, t, m in fastworker['sent'] if c == 1]
     assert admin_msgs and admin_msgs[-1][0].startswith('🤖 Avtomatik joylanmoqda') and admin_msgs[-1][1] is None
-    assert any(c == 888 and 'avtomatik joylanmoqda' in t for c, t, _ in fastworker['sent'])
 
 
 def test_auto_publish_still_asks_when_ai_flags(fastworker, monkeypatch):
     monkeypatch.setattr(worker, 'make_ai_description', _ai('Tibbiy da’vo'))
     with Session.begin() as db:
         db.add(Video(id='au2', sender_id=888, message_id=3002, file_id='f', brand_slug='auto-brand', status='queued'))
+    monkeypatch.setattr(worker, 'telegram', lambda *a, **k: None)
     worker.prepare_video('au2')
+    mine = [t for c, t, m in fastworker['sent'] if c == 888 and m]
+    assert mine and mine[-1].startswith('⚠️ AI ogohlantirishi')
+    worker.release_video('au2', 888)
     with Session() as db:
         assert db.get(Video, 'au2').status == 'awaiting_approval'
     assert 'au2' not in fastworker['queued']

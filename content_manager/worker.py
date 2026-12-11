@@ -14,12 +14,12 @@ import tempfile
 import logging
 from pathlib import Path
 import requests
-from sqlalchemy import select
+from sqlalchemy import select, update
 from .config import env, story_hook_overlay, superadmins, local_bot_api, max_download_bytes, max_bot_upload_bytes, telegram_api_base
 from .models import Session, Video, Account, Brand, Membership, Publication, Audit
 from .telegram_api import telegram, send, send_video, send_photo, inline
 from .publishers import upload_blob, download_blob, public_temporary_url, ig_publish, youtube_publish, telegram_business_story
-from .approval import main_key, story_key, tg_story_key, preview_text, approval_markup, SURFACE_NAMES
+from .approval import main_key, story_key, tg_story_key, preview_text, approval_markup, sender_preview, sender_markup, SURFACE_NAMES
 
 from .timeutil import parse_slots, next_free_slot, label, now_utc
 
@@ -208,10 +208,20 @@ def send_preview(video_id, local_media=None, kind='video'):
     """Media + text + buttons to every Super Admin."""
     text=preview_text(video_id)
     with Session() as db:
-        v=db.get(Video,video_id);key=v.object_key
+        v=db.get(Video,video_id);key=v.object_key;file_id=v.file_id
     for admin in superadmins():
         try:
-            if local_media and kind=='photo':
+            sent=False
+            if not local_media and file_id:
+                # Released after the sender confirmed: the local copy is gone, reuse the Telegram file.
+                try:
+                    field='photo' if kind=='photo' else 'video'
+                    telegram('sendPhoto' if kind=='photo' else 'sendVideo',{'chat_id':admin,field:file_id,'caption':'Oldindan ko‘rish'})
+                    sent=True
+                except Exception:
+                    log.exception('Preview by file_id failed for admin %s',admin)
+            if sent:pass
+            elif local_media and kind=='photo':
                 send_photo(admin,local_media,'🖼 Oldindan ko‘rish (post versiyasi)')
             elif local_media and os.path.getsize(local_media)<=max_bot_upload_bytes():
                 send_video(admin,local_media,'🎬 Oldindan ko‘rish (Reels/YouTube versiyasi)')
@@ -350,39 +360,54 @@ def prepare_video(video_id):
                 v.object_key=key;v.duration=duration;v.story_parts=ig_parts;v.tg_story_parts=tg_parts
                 v.caption=captions['caption'];v.hook=captions['hook'];v.youtube_title=captions['youtube_title'];v.youtube_description=captions['youtube_description']
                 v.error=('AI_FLAG:'+captions['flag']) if captions.get('flag') else ''
-                v.status='awaiting_approval'
+                v.status='awaiting_sender'
         except Exception as exc:
             fail(video_id,sender,'Tayyorlashda xatolik: '+str(exc));raise
-        # Auto-publish brands skip the approval step unless the AI flagged the video.
-        auto=bool(brand.auto_publish) and not captions.get('flag');when=None
-        if auto:
-            slots=brand_slots(brand)
-            when=next_free_slot(slots,taken_slots(stored['brand'])) if slots else None
-            with Session.begin() as db:
-                v=db.get(Video,video_id)
-                auto=v.status=='awaiting_approval'
-                if auto:
-                    v.approved_by=0
-                    if when:v.status='scheduled';v.scheduled_at=when
-                    else:v.status='approved'
-                    db.add(Audit(actor=0,action='auto_approved',brand_slug=stored['brand'],details=video_id))
-        if auto:
-            if not when:
-                from .bot import enqueue_publish
-                enqueue_publish(video_id)
-            head=f'🤖 Avtomatik: {label(when)} da joylanadi' if when else '🤖 Avtomatik joylanmoqda (tasdiq shart emas)'
-            notice=preview_text(video_id).replace('🕵️ Tasdiqlash kerak',head,1)
-            for admin in superadmins():
-                try:send(admin,notice)
-                except Exception:log.exception('Auto notice to %s failed',admin)
-        else:
-            send_preview(video_id,standard,kind)
-    if sender not in superadmins():
-        what='Rasm' if kind=='photo' else 'Video'
-        if auto and when: send(sender,f'🎬 {what} tayyor. {label(when)} da avtomatik joylanadi.')
-        elif auto: send(sender,f'🎬 {what} tayyor va avtomatik joylanmoqda. Hisobot keladi.')
-        else: send(sender,f'🕵️ {what} tayyor va Super Admin tasdig‘iga yuborildi. Tasdiqlangach joylanadi.'
-                   +('\n⚠️ AI ogohlantirish qoldirdi, qarorni Super Admin qiladi.' if captions.get('flag') else ''))
+    # The sender checks the AI text first (✅ Tasdiqlash / ✏️ Tahrirlash); release_video runs after ✅.
+    send(sender,sender_preview(video_id),sender_markup(video_id))
+
+
+def release_video(video_id, actor):
+    """Sender pressed ✅ Tasdiqlash. Then the brand rules apply as before: auto-publish brands go out
+    (at the next slot if slots are set), otherwise / AI-flagged videos go to the Super Admin.
+    A Super Admin confirming their own video counts as the approval. Returns the sender's reply or None."""
+    with Session.begin() as db:
+        # Atomic: a double press releases the video only once.
+        n=db.execute(update(Video).where(Video.id==video_id,Video.status=='awaiting_sender',Video.sender_id==actor)
+                     .values(status='awaiting_approval')).rowcount
+        if not n:return None
+        v=db.get(Video,video_id);brand=db.get(Brand,v.brand_slug)
+        slug=v.brand_slug;kind=v.media_kind or 'video'
+        flagged=(v.error or '').startswith('AI_FLAG:')
+        auto=bool(brand and brand.auto_publish) and not flagged
+        is_admin=actor in superadmins()
+        go=auto or is_admin
+        slots=brand_slots(brand) if go and brand else []
+        db.add(Audit(actor=actor,action='sender_confirmed',brand_slug=slug,details=video_id))
+    what='Rasm' if kind=='photo' else 'Video'
+    if not go:
+        send_preview(video_id,None,kind)
+        return (f'🕵️ {what} Super Admin tasdig‘iga yuborildi. Tasdiqlangach joylanadi.'
+                +('\n⚠️ AI ogohlantirish qoldirdi, qarorni Super Admin qiladi.' if flagged else ''))
+    when=next_free_slot(slots,taken_slots(slug)) if slots else None
+    with Session.begin() as db:
+        v=db.get(Video,video_id)
+        if v.status!='awaiting_approval':return None
+        v.approved_by=actor if is_admin else 0
+        if when:v.status='scheduled';v.scheduled_at=when
+        else:v.status='approved'
+        db.add(Audit(actor=v.approved_by,action='approved' if is_admin else 'auto_approved',brand_slug=slug,details=video_id))
+    if not when:
+        from .bot import enqueue_publish
+        enqueue_publish(video_id)
+    if not is_admin:
+        head=f'🤖 Avtomatik: {label(when)} da joylanadi' if when else '🤖 Avtomatik joylanmoqda (tasdiq shart emas)'
+        notice=preview_text(video_id).replace('🕵️ Tasdiqlash kerak',head,1)
+        for admin in superadmins():
+            try:send(admin,notice)
+            except Exception:log.exception('Auto notice to %s failed',admin)
+    if when:return f'✅ Tasdiqlandi. {what} {label(when)} da joylanadi.'
+    return f'✅ Tasdiqlandi. {what} joylanmoqda, hisobot keladi.'
 
 
 def publish_video(video_id):

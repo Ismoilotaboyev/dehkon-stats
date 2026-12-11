@@ -91,7 +91,7 @@ class Video(Base):
     sender_name: Mapped[str] = mapped_column(String(200), default='')
     scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
-    # received -> [awaiting_type] -> queued -> processing -> awaiting_approval -> [scheduled] -> approved
+    # received -> [awaiting_type] -> queued -> processing -> awaiting_sender -> awaiting_approval -> [scheduled] -> approved
     #   -> publishing -> published/partial;  or: rejected / failed / blocked / no_accounts / no_targets
     status: Mapped[str] = mapped_column(String(30), default='received')
     error: Mapped[str] = mapped_column(Text, default='')

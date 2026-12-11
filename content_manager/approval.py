@@ -45,6 +45,22 @@ def approval_markup(video_id, flagged=None):
     ])
 
 
+def sender_markup(video_id):
+    """Buttons the person who sent the video sees under the AI text."""
+    return inline([[('✅ Tasdiqlash', f'snd:ok:{video_id}'), ('✏️ Tahrirlash', f'snd:edit:{video_id}')]])
+
+
+def sender_preview(video_id):
+    """AI text shown to the sender before anything moves on."""
+    with Session() as db:
+        v = db.get(Video, video_id)
+        flag = ai_flag(v)
+        caption = v.caption or ''
+    return ((f'⚠️ AI ogohlantirishi: {flag}\n\n' if flag else '')
+            + f'📝 Bot yozgan matn:\n\n{caption[:3500]}\n\n'
+            'To‘g‘ri bo‘lsa ✅ Tasdiqlash, o‘zgartirish kerak bo‘lsa ✏️ Tahrirlash.')[:4000]
+
+
 def plan_lines(video_id):
     """One line per (account, surface): how many parts will be published, or why it is skipped."""
     with Session() as db:
