@@ -158,6 +158,10 @@ def make_ai_description(input_video,brand,video_note,kind='video',post_type=''):
     except subprocess.CalledProcessError:
         # Silent video: rely on visual frames instead.
         transcript=''
+    except Exception as e:
+        # Transcription provider unavailable (e.g. free gateway without speech-to-text): fall back to frames.
+        print('transcription failed, using frames only:', str(e)[:300], flush=True)
+        transcript=''
     if visual is None:
         length=media_info(input_video)['duration'];visual=[]
         for idx,second in enumerate((1, min(5,length/2), min(12,length*0.8))):
